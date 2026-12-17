@@ -799,12 +799,16 @@ class TestAlwaysSymbols(unittest.TestCase):
     def test_find_symbols(self):
         from scripts.find_symbols import match_symbols
         info = {"symbols": [
-            {"symbol": "NVDAUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "status": "TRADING",
+            {"symbol": "NVDAUSDT", "contractType": "TRADIFI_PERPETUAL", "quoteAsset": "USDT", "status": "TRADING",
              "underlyingType": "EQUITY", "onboardDate": NOW - 20 * DAY,
              "filters": [{"filterType": "MIN_NOTIONAL", "notional": "5"}]},
             {"symbol": "BTCUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "status": "TRADING",
              "underlyingType": "COIN", "onboardDate": 0, "filters": []},
-            {"symbol": "TSLAUSDT_260327", "contractType": "CURRENT_QUARTER", "quoteAsset": "USDT"}]}
-        self.assertEqual([r["symbol"] for r in match_symbols(info, ["nvda", "tsla"], NOW)], ["NVDAUSDT"])
-        rows = match_symbols(info, [], NOW)                           # 沒有關鍵字 → 所有非加密貨幣
+            {"symbol": "TSLAUSDT_260327", "contractType": "CURRENT_QUARTER", "quoteAsset": "USDT"},
+            {"symbol": "TSLAUSDC", "contractType": "PERPETUAL", "quoteAsset": "USDC", "underlyingType": "EQUITY"}]}
+        # 2026-12-17：美股合約的類型不是 PERPETUAL，原本被濾掉 → 有關鍵字時任何類型都要列出
+        got = match_symbols(info, ["nvda", "tsla"], NOW)
+        self.assertEqual([r["symbol"] for r in got], ["NVDAUSDT", "TSLAUSDC", "TSLAUSDT_260327"])
+        self.assertEqual(got[0]["ctype"], "TRADIFI_PERPETUAL")
+        rows = match_symbols(info, [], NOW)                           # 沒有關鍵字 → 非一般加密貨幣的 USDT 永續
         self.assertEqual([(r["symbol"], r["days"], r["min_notional"]) for r in rows], [("NVDAUSDT", 20, 5.0)])
