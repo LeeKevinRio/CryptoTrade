@@ -41,6 +41,7 @@ DEFAULTS = {
     "top_volume": 0,            # > 0 → 每次判斷前改用「過去 30 天成交額前 N 名」取代 symbols
     "min_listed_days": 90,      # 名單只收上市滿 90 天的幣（與回測一致）
     "mode": "long",             # long：只做多；ls：多空都做（跌破均線做空，站回均線回補）
+    "always_symbols": [],       # 固定加入的標的（不看成交量排名），例如美股合約 NVDAUSDT
     "symbol_capital": {},       # 個別標的的單筆保證金（U），覆蓋 capital_usdt / N；名目 = 保證金 × 槓桿
     "symbol_leverage": {},      # 個別標的的槓桿，覆蓋 leverage；例：{BTCUSDT: 2}
     "take_profit_short_pct": 0,  # 空單收盤獲利達此 % 就停利（0＝不停利）；多單不設停利
@@ -212,6 +213,8 @@ async def resolve_symbols(api, cfg: dict, positions: dict[str, dict],
         except Exception as e:  # noqa: BLE001 — 排名失敗就沿用 settings 的清單，不中斷交易判斷
             logger.warning("成交量前 %d 名取得失敗，改用設定清單 %s: %s", n, cfg["symbols"], e)
             base = list(cfg["symbols"])
+    # 固定加入的標的（例如美股合約）：不看成交量排名，每次都判斷；金額與其他標的相同
+    base += [s for s in (cfg.get("always_symbols") or []) if s not in base]
     extra = [s for s in held if s not in base] if n > 0 else []
     return base + extra, extra, cache
 
@@ -238,7 +241,7 @@ async def run_cycle(api, cfg: dict, dry_run: bool = False, now_ms: int | None = 
     sides = allowed_sides(mode)
     positions = {p["symbol"]: p for p in await api.get_open_positions()}
     symbols, extra, cache = await resolve_symbols(api, cfg, positions, now_ms)
-    slots = int(cfg.get("top_volume") or 0) or len(cfg["symbols"])
+    slots = int(cfg.get("top_volume") or 0) or len(cfg["symbols"]) or 1
     per_symbol = float(cfg["capital_usdt"]) / slots
     avail = None
     out = []
@@ -373,8 +376,12 @@ async def run_cycle(api, cfg: dict, dry_run: bool = False, now_ms: int | None = 
                 if want != "FLAT":
                     rec = await open_new(sym, base, want, lev)
         except Exception as e:  # noqa: BLE001 — 單一標的失敗不影響其他標的
-            rec = {**base, "action": "error", "note": str(e)}
-            logger.error("%s 判斷／下單失敗: %s", sym, e)
+            if getattr(e, "code", None) == -1121:      # Invalid symbol：設定裡的代號在幣安合約不存在
+                rec = {**base, "action": "skip",
+                       "note": "幣安 U 本位合約沒有這個代號（用 python -m scripts.find_symbols 查正確名稱）"}
+            else:
+                rec = {**base, "action": "error", "note": str(e)}
+                logger.error("%s 判斷／下單失敗: %s", sym, e)
         if rec is not None:
             emit(rec)
     # 等待名單裡今天沒判斷到的幣（掉出名單）：只更新是否解除等待，不交易
