@@ -763,3 +763,48 @@ class TestTopNPyramid(unittest.TestCase):
         # 空在 10 → 跌到 8.9 加碼（平均價約 9.42）→ 反彈回 10.5：不加碼小虧，加碼後虧更多
         s = [30.0] * 60 + [20.0] * 20 + [10.0] * 12 + [8.9] * 3 + [10.5] * 6
         self.assertLess(self._run(s, add_at=0.10).daily.sum(), self._run(s).daily.sum())
+
+
+class TestAlwaysSymbols(unittest.TestCase):
+    """2026-12-17：成交量前 N 名之外，固定加入指定標的（美股合約）"""
+
+    UP, DOWN = (10, 10, 10, 10, 12, 1), (10, 10, 10, 10, 8, 1)
+
+    def test_added_on_top_of_top_volume(self):
+        series = {"AUSDT": (self.UP, 5), "BUSDT": (self.UP, 9), "NVDAUSDT": (self.DOWN, 0)}
+        api = TestTopVolume()._api({"AUSDT": series["AUSDT"], "BUSDT": series["BUSDT"]})
+        api.get_klines = AsyncMock(side_effect=lambda sym, *_a, **_k: _kl_vol(*series[sym]))
+        cfg = {**CFG, "mode": "ls", "top_volume": 2, "always_symbols": ["NVDAUSDT", "BUSDT"]}
+        rows = asyncio.run(bot.run_cycle(api, cfg, now_ms=NOW))
+        self.assertEqual([r["symbol"] for r in rows], ["BUSDT", "AUSDT", "NVDAUSDT"])   # 不重複、排在名單後
+        self.assertEqual(rows[2]["action"], "short")                                    # 照同一套規則
+
+    def test_unknown_symbol_is_skipped_with_hint(self):
+        class Invalid(Exception):
+            code = -1121
+        api = _api(closes=self.UP)
+        api.get_klines = AsyncMock(side_effect=Invalid("Invalid symbol."))
+        cfg = {**CFG, "symbols": [], "always_symbols": ["SPCXUSDT"]}
+        rec = asyncio.run(bot.run_cycle(api, cfg, now_ms=NOW))[0]
+        self.assertEqual(rec["action"], "skip")
+        self.assertIn("沒有這個代號", rec["note"])
+        api.futures_market_order.assert_not_awaited()
+
+    def test_too_new_listing_is_skipped(self):
+        api = _api(closes=(10, 12, 1))                                # 只有 2 根已收盤日 K
+        rec = asyncio.run(bot.run_cycle(api, {**CFG, "symbols": [], "always_symbols": ["NVDAUSDT"]}, now_ms=NOW))[0]
+        self.assertEqual(rec["action"], "skip")
+        self.assertIn("日 K 不足", rec["note"])
+
+    def test_find_symbols(self):
+        from scripts.find_symbols import match_symbols
+        info = {"symbols": [
+            {"symbol": "NVDAUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "status": "TRADING",
+             "underlyingType": "EQUITY", "onboardDate": NOW - 20 * DAY,
+             "filters": [{"filterType": "MIN_NOTIONAL", "notional": "5"}]},
+            {"symbol": "BTCUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "status": "TRADING",
+             "underlyingType": "COIN", "onboardDate": 0, "filters": []},
+            {"symbol": "TSLAUSDT_260327", "contractType": "CURRENT_QUARTER", "quoteAsset": "USDT"}]}
+        self.assertEqual([r["symbol"] for r in match_symbols(info, ["nvda", "tsla"], NOW)], ["NVDAUSDT"])
+        rows = match_symbols(info, [], NOW)                           # 沒有關鍵字 → 所有非加密貨幣
+        self.assertEqual([(r["symbol"], r["days"], r["min_notional"]) for r in rows], [("NVDAUSDT", 20, 5.0)])
