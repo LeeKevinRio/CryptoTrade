@@ -812,3 +812,43 @@ class TestAlwaysSymbols(unittest.TestCase):
         self.assertEqual(got[0]["ctype"], "TRADIFI_PERPETUAL")
         rows = match_symbols(info, [], NOW)                           # 沒有關鍵字 → 非一般加密貨幣的 USDT 永續
         self.assertEqual([(r["symbol"], r["days"], r["min_notional"]) for r in rows], [("NVDAUSDT", 20, 5.0)])
+
+
+class TestFiveX(unittest.TestCase):
+    """2026-12-20：新的單一律 5 倍、停損 10%；之前的 1 倍、2 倍舊倉繼續管理"""
+
+    C = {**CFG, "mode": "ls", "symbols": ["BTCUSDT"], "capital_usdt": 25.0, "leverage": 5,
+         "also_own_leverages": [1, 2], "take_profit_short_pct": 20, "stop_loss_pct": 10}
+    DOWN, UP = (10, 10, 10, 10, 8, 1), (10, 10, 10, 10, 12, 1)
+
+    def test_new_order_is_5x_and_btc_fits_default_budget(self):
+        api = _api(closes=self.DOWN, price=60500.0)
+        api.get_symbol_info = AsyncMock(return_value={"filters": [
+            {"filterType": "LOT_SIZE", "stepSize": "0.001"}, {"filterType": "MIN_NOTIONAL", "notional": "50"}]})
+        api.client.futures_account = AsyncMock(return_value={"availableBalance": "30"})
+        rec = asyncio.run(bot.run_cycle(api, self.C, now_ms=NOW))[0]
+        self.assertEqual((rec["action"], rec["qty"]), ("short", 0.002))      # 25U × 5 倍 → 0.002 顆（約 121U）
+        api.set_leverage.assert_awaited_with("BTCUSDT", 5)
+
+    def test_old_2x_and_1x_positions_still_managed(self):
+        for lev in (1, 2):
+            pos = [{"symbol": "BTCUSDT", "side": "SHORT", "quantity": 0.002, "entry_price": 9, "leverage": lev}]
+            api = _api(closes=self.DOWN, positions=pos)                       # 空在 9，收盤 8：+11%，續抱
+            rec = asyncio.run(bot.run_cycle(api, self.C, now_ms=NOW))[0]
+            self.assertEqual(rec["action"], "hold_short")
+
+    def test_stop_loss_10pct(self):
+        pos = [{"symbol": "BTCUSDT", "side": "SHORT", "quantity": 0.002, "entry_price": 7.2, "leverage": 5}]
+        api = _api(closes=self.DOWN, positions=pos)                           # 空在 7.2，收盤 8：-11.1%
+        rec = asyncio.run(bot.run_cycle(api, self.C, now_ms=NOW, locks={}))[0]
+        self.assertEqual(rec["action"], "sl_cover")
+
+    def test_ruin_marks_account_wipeout(self):
+        import pandas as pd
+        from backtest import daily_trend as d
+        idx = pd.date_range("2024-01-01", periods=4, freq="D", tz="UTC")
+        res = d.Result(pd.Series(dtype=float), {}, pd.Series([0.1, -1.2, 0.5, 0.5], index=idx))
+        out, when = d._with_ruin(res)
+        self.assertEqual(when, idx[1])
+        self.assertEqual(list(out.daily), [0.1, -1.0, 0.0, 0.0])
+        self.assertIsNone(d._with_ruin(d.Result(pd.Series(dtype=float), {}, pd.Series([0.1, -0.5], index=idx[:2])))[1])

@@ -640,6 +640,48 @@ def topn_add_report(closes: pd.DataFrame, funding: pd.DataFrame, qvol: pd.DataFr
     return "\n".join(L)
 
 
+def _with_ruin(res: Result):
+    """槓桿下組合單日虧損可能超過 100%：那天起視為帳戶歸零（之後報酬為 0）。回傳 (結果, 歸零日期或 None)"""
+    d = res.daily.copy()
+    bad = d[d <= -1]
+    if bad.empty:
+        return res, None
+    when = bad.index[0]
+    d[d.index > when] = 0.0
+    d[when] = -1.0
+    monthly = (1 + d).groupby(d.index.to_period("M")).prod() - 1
+    return Result(monthly, res.contrib, d), when
+
+
+LEV_VARIANTS = [("2 倍 停損 20%（原設定）", 2.0, 0.20), ("2 倍 停損 10%", 2.0, 0.10), ("3 倍 停損 10%", 3.0, 0.10),
+                ("5 倍 停損 10%（新設定）", 5.0, 0.10), ("5 倍 停損 20%", 5.0, 0.20)]
+
+
+def topn_lev_report(closes: pd.DataFrame, funding: pd.DataFrame, qvol: pd.DataFrame, top_n: int,
+                    tp: float = 0.20) -> str:
+    """槓桿 2／3／5 倍的結果（不選參數，只呈現）。強平以收盤逆向達 0.9／槓桿 近似，盤中觸及不計 → 偏樂觀"""
+    uni = topn_universe(closes, qvol, top_n)
+    start = uni.any(axis=1).idxmax()
+    closes, funding, uni = closes.loc[start:], funding.loc[start:], uni.loc[start:]
+    L = [f"# 日線 50 均線 × 成交量前 {top_n} 名（多空）：槓桿 2／3／5 倍", "",
+         f"空單停利 {tp:.0%}、停利後等待，不變。強平以「收盤逆向達 0.9／槓桿」近似（5 倍＝18%），"
+         "盤中先觸及強平價的情況沒有計入，實際只會更差。組合單日虧損達 100% 視為帳戶歸零。", "",
+         f"資料：{closes.index[0]:%Y-%m-%d} ~ {closes.index[-1]:%Y-%m-%d}；候選池 {closes.shape[1]} 個幣", "", "```"]
+    cols = []
+    for name, lev, sl in LEV_VARIANTS:
+        raw = topn_sma(closes, funding, uni, top_n, mode="ls", tp=tp, sl=sl, lev=lev)
+        r, ruin = _with_ruin(raw)
+        cols.append((name, r))
+        L.append(f"  {name:<18} {_stats(r)} | 停損 {raw.sl_exits} 次、強平 {raw.liquidations} 次"
+                 + (f" | ⚠ {ruin:%Y-%m-%d} 帳戶歸零" if ruin is not None else ""))
+    L += ["", "  逐年（組合報酬）"]
+    for y in sorted({d.year for d in cols[0][1].daily.index}):
+        sel = cols[0][1].daily.index.year == y
+        L.append(f"    {y}  " + "   ".join(f"{n.split('（')[0]} {((1 + r.daily[sel]).prod() - 1) * 100:+.1f}%" for n, r in cols))
+    L.append("```")
+    return "\n".join(L)
+
+
 def main():
     ap = argparse.ArgumentParser(description="日線長期順勢驗證")
     ap.add_argument("--months", type=int, default=86)
@@ -654,6 +696,7 @@ def main():
     ap.add_argument("--reentry", action="store_true", help="與 --top-symbols 併用：停利後要不要等待")
     ap.add_argument("--mid", action="store_true", help="與 --top-symbols 併用：停利後多久能再進場（折衷版本）")
     ap.add_argument("--add", action="store_true", help="與 --top-symbols 併用：獲利後加碼")
+    ap.add_argument("--lev", action="store_true", help="與 --top-symbols 併用：槓桿 2／3／5 倍")
     args = ap.parse_args()
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -664,7 +707,7 @@ def main():
         syms = sorted({x.strip().upper() for x in args.top_symbols.split(",") if x.strip()} | set(DEV))
         closes, funding, qvol = daily_panel(syms, args.months)
         closes = closes.dropna(axis=1, how="all")
-        md = (topn_add_report if args.add else topn_mid_report if args.mid else topn_reentry_report if args.reentry else topn_sl_report if args.sl else topn_tp_report if args.tp
+        md = (topn_lev_report if args.lev else topn_add_report if args.add else topn_mid_report if args.mid else topn_reentry_report if args.reentry else topn_sl_report if args.sl else topn_tp_report if args.tp
               else topn_ls_report if args.ls else topn_report)(
             closes, funding.reindex(columns=closes.columns), qvol.reindex(columns=closes.columns), args.top_n)
         print(md)

@@ -28,7 +28,12 @@ jobs:
       - name: 驗證
         run: |
           D=$(date -u +%F); mkdir -p reports
-          if grep -q "top10-add" backtest/.daily-trend-trigger; then
+          if grep -q "top10-lev" backtest/.daily-trend-trigger; then
+            # 槓桿 2／3／5 倍（空單停利 20%，停損 10%／20%）
+            ALL=$(python -m backtest.top_volume --top 100 --json)
+            PICK=$(python -c "import json,sys;from backtest.candidates import EXCLUDED;print(','.join(s for s in json.loads(sys.argv[1]) if s not in EXCLUDED))" "$ALL")
+            python -m backtest.daily_trend --months 72 --top-symbols "$PICK" --top-n 10 --lev --out reports/daily-trend-top10-lev-$D.md
+          elif grep -q "top10-add" backtest/.daily-trend-trigger; then
             # 獲利達 10% 加碼一次（空單／多空都加）vs 不加碼
             ALL=$(python -m backtest.top_volume --top 100 --json)
             PICK=$(python -c "import json,sys;from backtest.candidates import EXCLUDED;print(','.join(s for s in json.loads(sys.argv[1]) if s not in EXCLUDED))" "$ALL")
