@@ -198,10 +198,19 @@ TOPN_CRITERIA = Criteria(min_trades=36)
 
 
 def topn_universe(closes: pd.DataFrame, qvol: pd.DataFrame, top_n: int,
-                  window: int = 30, min_age: int = 90) -> pd.DataFrame:
-    """第 t 天的成交量前 N 名（point-in-time）：上市滿 min_age 天者中，過去 window 天平均成交額排名"""
+                  window: int = 30, min_age: int = 90,
+                  max_rise: float | None = None, max_drop: float | None = None) -> pd.DataFrame:
+    """第 t 天的成交量前 N 名（point-in-time）：上市滿 min_age 天者中，過去 window 天平均成交額排名。
+    max_rise／max_drop：過去 30 天漲幅超過 max_rise 或跌幅超過 |max_drop| 的幣當天不列入（與實盤 exclude_hyped 一致）"""
     age = closes.notna().cumsum()
-    avg = qvol.rolling(window, min_periods=window).mean().where(age >= min_age)
+    ok = age >= min_age
+    if max_rise is not None or max_drop is not None:
+        chg = closes / closes.shift(30) - 1
+        if max_rise is not None:
+            ok &= ~(chg > max_rise)
+        if max_drop is not None:
+            ok &= ~(chg < max_drop)
+    avg = qvol.rolling(window, min_periods=window).mean().where(ok)
     return avg.rank(axis=1, ascending=False, method="first") <= top_n
 
 
@@ -682,6 +691,44 @@ def topn_lev_report(closes: pd.DataFrame, funding: pd.DataFrame, qvol: pd.DataFr
     return "\n".join(L)
 
 
+def topn_hype_report(closes: pd.DataFrame, funding: pd.DataFrame, qvol: pd.DataFrame, top_n: int,
+                     tp: float = 0.20, sl: float = 0.20) -> str:
+    """事先定好：名單排除 30 天漲超過 100% 或跌超過 60% 的幣 vs 不排除；
+    2 倍下年化、最大回撤、夏普三項中至少兩項不比現行差就啟用（動機是實盤 BTW 的教訓，屬於風控）"""
+    base_u = topn_universe(closes, qvol, top_n)
+    filt_u = topn_universe(closes, qvol, top_n, max_rise=1.0, max_drop=-0.6)
+    start = base_u.any(axis=1).idxmax()
+    closes, funding = closes.loc[start:], funding.loc[start:]
+    base_u, filt_u = base_u.loc[start:], filt_u.loc[start:]
+    swapped = int((base_u & ~filt_u).to_numpy().sum())
+    L = [f"# 日線 50 均線 × 成交量前 {top_n} 名（多空）：排除暴漲暴跌的幣", "",
+         f"空單停利 {tp:.0%}、停損 {sl:.0%}、停利後等待，不變。排除：過去 30 天漲幅超過 100% 或跌幅超過 60% 的幣"
+         "當天不列入名單（由下一名遞補）；已持有的照樣管理到出場。"
+         "啟用條件：2 倍下年化、最大回撤、夏普三項中至少兩項不比現行差。", "",
+         f"資料：{closes.index[0]:%Y-%m-%d} ~ {closes.index[-1]:%Y-%m-%d}；候選池 {closes.shape[1]} 個幣；"
+         f"原本在前 {top_n} 名、被排除的「幣 × 天」共 {swapped} 次", "", "```"]
+    verdict = ""
+    cols = []
+    for lev in (1.0, 2.0):
+        b = topn_sma(closes, funding, base_u, top_n, mode="ls", tp=tp, sl=sl, lev=lev)
+        f = topn_sma(closes, funding, filt_u, top_n, mode="ls", tp=tp, sl=sl, lev=lev)
+        mb, mf = _metrics(b), _metrics(f)
+        not_worse = (mf[0] >= mb[0]) + (mf[1] <= mb[1]) + (mf[2] >= mb[2])
+        L.append(f"  {lev:g} 倍 不排除（現行）   {_stats(b)} | 停損 {b.sl_exits} 次、強平 {b.liquidations} 次")
+        L.append(f"  {lev:g} 倍 排除暴漲暴跌     {_stats(f)} | 停損 {f.sl_exits} 次、強平 {f.liquidations} 次"
+                 f" | 三項中 {not_worse} 項不比現行差")
+        L.append("")
+        if lev == 2.0:
+            verdict = "啟用" if not_worse >= 2 else "不啟用"
+            cols = [("不排除", b), ("排除", f)]
+    L.append("  逐年（組合報酬，2 倍）")
+    for y in sorted({d.year for d in cols[0][1].daily.index}):
+        sel = cols[0][1].daily.index.year == y
+        L.append(f"    {y}  " + "   ".join(f"{n} {((1 + r.daily[sel]).prod() - 1) * 100:+.1f}%" for n, r in cols))
+    L += ["", f"  結論：{verdict}", "```"]
+    return "\n".join(L)
+
+
 def main():
     ap = argparse.ArgumentParser(description="日線長期順勢驗證")
     ap.add_argument("--months", type=int, default=86)
@@ -697,6 +744,7 @@ def main():
     ap.add_argument("--mid", action="store_true", help="與 --top-symbols 併用：停利後多久能再進場（折衷版本）")
     ap.add_argument("--add", action="store_true", help="與 --top-symbols 併用：獲利後加碼")
     ap.add_argument("--lev", action="store_true", help="與 --top-symbols 併用：槓桿 2／3／5 倍")
+    ap.add_argument("--hype", action="store_true", help="與 --top-symbols 併用：排除暴漲暴跌的幣")
     args = ap.parse_args()
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -707,7 +755,7 @@ def main():
         syms = sorted({x.strip().upper() for x in args.top_symbols.split(",") if x.strip()} | set(DEV))
         closes, funding, qvol = daily_panel(syms, args.months)
         closes = closes.dropna(axis=1, how="all")
-        md = (topn_lev_report if args.lev else topn_add_report if args.add else topn_mid_report if args.mid else topn_reentry_report if args.reentry else topn_sl_report if args.sl else topn_tp_report if args.tp
+        md = (topn_hype_report if args.hype else topn_lev_report if args.lev else topn_add_report if args.add else topn_mid_report if args.mid else topn_reentry_report if args.reentry else topn_sl_report if args.sl else topn_tp_report if args.tp
               else topn_ls_report if args.ls else topn_report)(
             closes, funding.reindex(columns=closes.columns), qvol.reindex(columns=closes.columns), args.top_n)
         print(md)

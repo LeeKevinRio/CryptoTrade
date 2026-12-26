@@ -852,3 +852,52 @@ class TestFiveX(unittest.TestCase):
         self.assertEqual(when, idx[1])
         self.assertEqual(list(out.daily), [0.1, -1.0, 0.0, 0.0])
         self.assertIsNone(d._with_ruin(d.Result(pd.Series(dtype=float), {}, pd.Series([0.1, -0.5], index=idx[:2])))[1])
+
+
+class TestExcludeHyped(unittest.TestCase):
+    """2026-12-26：BTW 暴漲中被 5 倍做空 → 成交量名單排除 30 天暴漲暴跌的幣"""
+
+    FLAT = [10.0] * 40
+
+    def _api(self, series, positions=()):
+        api = TestTopVolume()._api({k: ((10,) * 6, 1) for k in series}, positions=positions)
+        api.get_klines = AsyncMock(side_effect=lambda sym, *_a, **_k: _kl_vol(series[sym][0], series[sym][1]))
+        return api
+
+    def test_pumped_and_crashed_coins_are_left_out(self):
+        pump = [10.0] * 9 + [10.0 + i for i in range(31)]               # 30 天 +200%
+        crash = [10.0] * 9 + [10.0 - 0.25 * i for i in range(31)]       # 30 天 -75%
+        down = self.FLAT[:-2] + [9.0, 9.0]                              # 一般的幣，收盤在均線下
+        series = {"PUMPUSDT": (pump + [1], 99), "CRASHUSDT": (crash + [1], 98),
+                  "AUSDT": (down + [1], 5), "BUSDT": (down + [1], 4)}
+        cfg = {**CFG, "sma_days": 5, "mode": "ls", "top_volume": 2, "exclude_hyped": True}
+        rows = asyncio.run(bot.run_cycle(self._api(series), cfg, now_ms=NOW))
+        self.assertEqual([r["symbol"] for r in rows], ["AUSDT", "BUSDT"])           # 妖幣不進名單，由下一名遞補
+        off = asyncio.run(bot.run_cycle(self._api(series), {**cfg, "exclude_hyped": False}, now_ms=NOW))
+        self.assertEqual([r["symbol"] for r in off], ["PUMPUSDT", "CRASHUSDT"])
+
+    def test_held_hyped_coin_still_managed_but_not_reopened(self):
+        crash = [10.0] * 9 + [10.0 - 0.25 * i for i in range(31)]
+        down = self.FLAT[:-2] + [9.0, 9.0]
+        series = {"CRASHUSDT": (crash + [1], 98), "AUSDT": (down + [1], 5)}
+        pos = [{"symbol": "CRASHUSDT", "side": "SHORT", "quantity": 3, "entry_price": 2.6, "leverage": 1}]
+        cfg = {**CFG, "sma_days": 5, "mode": "ls", "top_volume": 1, "exclude_hyped": True}
+        rows = {r["symbol"]: r for r in asyncio.run(bot.run_cycle(self._api(series, pos), cfg, now_ms=NOW))}
+        self.assertEqual(rows["CRASHUSDT"]["action"], "hold_short")                 # 已持有：照樣管理
+        self.assertIn("掉出", rows["CRASHUSDT"]["note"])
+
+    def test_backtest_universe_filter(self):
+        import numpy as np
+        import pandas as pd
+        from backtest import daily_trend as d
+        idx = pd.date_range("2024-01-01", periods=200, freq="D", tz="UTC")
+        steady = pd.Series(10.0, index=idx)
+        pump = pd.Series(np.r_[np.full(150, 10.0), np.linspace(10, 80, 50)], index=idx)   # 最後 30 天 +115%
+        closes = pd.DataFrame({"PUMPUSDT": pump, "AUSDT": steady})
+        qvol = pd.DataFrame({"PUMPUSDT": 9.0, "AUSDT": 1.0}, index=idx)
+        base = d.topn_universe(closes, qvol, top_n=1)
+        filt = d.topn_universe(closes, qvol, top_n=1, max_rise=1.0, max_drop=-0.6)
+        self.assertTrue(base["PUMPUSDT"].iloc[-1])
+        self.assertFalse(filt["PUMPUSDT"].iloc[-1])                                 # 暴漲中：被排除
+        self.assertTrue(filt["AUSDT"].iloc[-1])                                     # 下一名遞補
+        self.assertTrue(filt["PUMPUSDT"].iloc[120])                                 # 還沒暴漲時照常在名單內
