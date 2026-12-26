@@ -41,6 +41,7 @@ DEFAULTS = {
     "top_volume": 0,            # > 0 → 每次判斷前改用「過去 30 天成交額前 N 名」取代 symbols
     "min_listed_days": 90,      # 名單只收上市滿 90 天的幣（與回測一致）
     "mode": "long",             # long：只做多；ls：多空都做（跌破均線做空，站回均線回補）
+    "exclude_hyped": False,     # True → 過去 30 天漲超過 100% 或跌超過 60% 的幣不列入成交量名單
     "always_symbols": [],       # 固定加入的標的（不看成交量排名），例如美股合約 NVDAUSDT
     "symbol_capital": {},       # 個別標的的單筆保證金（U），覆蓋 capital_usdt / N；名目 = 保證金 × 槓桿
     "symbol_leverage": {},      # 個別標的的槓桿，覆蓋 leverage；例：{BTCUSDT: 2}
@@ -193,7 +194,8 @@ async def resolve_symbols(api, cfg: dict, positions: dict[str, dict],
     base = list(cfg["symbols"])
     cache: dict[str, list] = {}
     if n > 0:
-        from src.data.universe import rank_symbols
+        from src.data.universe import is_hyped, rank_symbols
+        hyped: list[str] = []
         try:
             info = await api.client.futures_exchange_info()
             tickers = await api.client.futures_ticker()
@@ -205,7 +207,12 @@ async def resolve_symbols(api, cfg: dict, positions: dict[str, dict],
                 except Exception as e:  # noqa: BLE001 — 抓不到就不列入
                     logger.warning("%s 日 K 取得失敗，不列入名單: %s", sym, e)
                     continue
+                if cfg.get("exclude_hyped") and is_hyped(closed_closes(cache[sym], now_ms)[-31:]):
+                    hyped.append(sym)                 # 30 天暴漲／暴跌的幣：不列入名單（已持有的照樣管理到出場）
+                    continue
                 vols.append((sym, avg_quote_volume(cache[sym], now_ms)))
+            if hyped:
+                logger.info("排除 30 天暴漲暴跌的標的：%s", " ".join(hyped))
             vols.sort(key=lambda x: x[1], reverse=True)
             base = [s for s, _ in vols[:n]]
             if not base:
